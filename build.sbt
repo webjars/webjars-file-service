@@ -13,8 +13,8 @@ libraryDependencies ++= Seq(
 
   "org.slf4j" % "slf4j-simple" % "2.0.20",
 
-  "dev.zio" %% "zio-test"     % "2.1.27" % Test,
-  "dev.zio" %% "zio-test-sbt" % "2.1.27" % Test,
+  "dev.zio" %% "zio-test"     % "2.1.28" % Test,
+  "dev.zio" %% "zio-test-sbt" % "2.1.28" % Test,
   // Local S3 emulator for tests and `Test/run` without AWS credentials.
   // Excludes its slf4j 1.x binding, which conflicts with slf4j-simple 2.x.
   ("io.floci" % "testcontainers-floci" % "2.18.0" % Test).exclude("org.slf4j", "slf4j-simple"),
@@ -48,4 +48,4 @@ Compile / packageDoc / publishArtifact := false
 // SkillsJars: extract agent Skills with `./sbta extractSkillsJars`
 skillsJarsOutputDir := Some(file(".kiro/skills"))
 
-libraryDependencies += "com.jamesward" % "skills" % "0.0.31" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.33" % Skills
