@@ -14,7 +14,7 @@ rotate="${1:-}"
 stack=webjars-file-service-prod
 heroku_app="${HEROKU_APP:-webjars-file-service}"
 read -r -a aws <<< "${AWS:-aws}"
-aws() { "${aws[@]}" --region us-east-1 "$@"; }
+aws() { command "${aws[@]}" --region us-east-1 "$@"; }  # `command`: not this function again when AWS is just `aws`
 
 output() {
   aws cloudformation describe-stacks --stack-name "$stack" \
