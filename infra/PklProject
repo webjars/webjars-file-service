@@ -1,6 +1,12 @@
 amends "pkl:Project"
 
 dependencies {
+  // Keep these commented development dependency alternatives. Do not remove
+  // them when updating the released package version.
+  //   ["cfn-pkl-extras"] = import("../../../cfn-pkl-extras/src/PklProject")
+  ["cfn-pkl-extras"] {
+    uri = "package://pkg.pkl-lang.org/github.com/jamesward/cfn-pkl-extras/cfn-pkl-extras@0.2.15"
+  }
   ["cfn"] {
     uri = "package://pkg.pkl-lang.org/github.com/aws-cloudformation/cloudformation-pkl/cloudformation@0.1.7"
   }

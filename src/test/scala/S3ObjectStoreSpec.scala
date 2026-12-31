@@ -6,8 +6,8 @@ import java.util.UUID
 
 /**
  * The S3 client against Floci and, when
- * `S3_INTEGRATION=true` with `S3_BUCKET` and AWS credentials set (e.g.
- * `set -a; . ./.env.local; set +a`), against real S3. The real-S3 suite
+ * `S3_INTEGRATION=true` with `S3_BUCKET` and AWS credentials set (the
+ * service's, from Heroku: AGENTS.md), against real S3. The real-S3 suite
  * writes a handful of small objects under `test/<uuid>/`.
  */
 object S3ObjectStoreSpec extends ZIOSpecDefault:

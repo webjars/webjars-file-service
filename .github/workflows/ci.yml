@@ -33,3 +33,17 @@ jobs:
 
     - name: Run tests
       run: sbt test
+
+  infra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v7
+    # Git sync deploys infra/aws.yaml, which has to be what infra/aws.pkl makes.
+    - uses: pkl-community/setup-pkl@v0
+      with:
+        pkl-version: 0.33.2
+    - run: pkl eval aws.pkl -f yaml -o aws.yaml
+      working-directory: infra
+    - run: git diff --exit-code infra/aws.yaml
+    - run: pipx run cfn-lint infra/aws.yaml

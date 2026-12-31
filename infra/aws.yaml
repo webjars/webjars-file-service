@@ -4,6 +4,10 @@ Resources:
   Bucket:
     Type: AWS::S3::Bucket
     Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
       LifecycleConfiguration:
         Rules:
         - ExpirationInDays: 1
@@ -23,6 +27,8 @@ Resources:
   User:
     Type: AWS::IAM::User
     Properties:
+      PermissionsBoundary:
+        Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/webjars-file-service-boundary
       Policies:
       - PolicyDocument:
           Version: 2012-10-17

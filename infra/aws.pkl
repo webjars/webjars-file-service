@@ -6,33 +6,25 @@
 /// CloudFormation resource: its secret would be exposed in stack outputs.
 /// `deploy.sh` creates and rotates it out of band.
 ///
+/// `webjars-file-service-prod` is deployed by CloudFormation Git sync from `main` (`deploy-prod.yaml`), as a role in the `bootstrap`
+/// stack of jamesward/projects, which may make the user only with `webjars-file-service-boundary`. `deploy.sh` deploys the other
+/// stacks itself.
+///
 /// Regenerate after editing: `pkl eval aws.pkl -f yaml -o aws.yaml`
 amends "@cfn/template.pkl"
 
 import "@cfn/cloudformation.pkl"
 import "@cfn/aws/s3/bucket.pkl" as s3bucket
 import "@cfn/aws/iam/user.pkl" as iamuser
+import "@cfn-pkl-extras/storage.pkl"
+import "@cfn-pkl-extras/gitsync.pkl"
 
 Description = "webjars-file-service: S3 bucket for webjar files and an IAM user with read/write access"
 
 Resources {
-  ["Bucket"] = new s3bucket.Bucket {
-    // Stored files are the only copy of extracted webjars outside Maven
-    // Central; re-populating ~15M objects costs ~$80 in PUTs, so keep the
-    // bucket if the stack is deleted or the resource replaced.
-    DeletionPolicy = "Retain"
-    UpdateReplacePolicy = "Retain"
-    PublicAccessBlockConfiguration {
-      BlockPublicAcls = true
-      BlockPublicPolicy = true
-      IgnorePublicAcls = true
-      RestrictPublicBuckets = true
-    }
-    OwnershipControls {
-      Rules {
-        new { ObjectOwnership = "BucketOwnerEnforced" }
-      }
-    }
+  // Stored files are the only copy of extracted webjars outside Maven Central; re-populating ~15M objects costs ~$80 in PUTs, so
+  // it's cfn-pkl-extras' private bucket, which deleting the stack or replacing the resource keeps.
+  ["Bucket"] = (new s3bucket.Bucket {
     // S3ObjectStoreSpec's real-S3 suite writes under test/ and the service
     // user can't delete; the service itself never writes there.
     LifecycleConfiguration {
@@ -45,9 +37,11 @@ Resources {
         }
       }
     }
-  }
+  }) |> storage.privateBucket
 
   ["User"] = new iamuser.User {
+    // The most its access key can do, whatever its policy says: the bootstrap stack's `webjars-file-service-boundary`.
+    PermissionsBoundary = gitsync.policyArn("webjars-file-service-boundary")
     Policies {
       new {
         PolicyName = "webjars-file-service-bucket"
