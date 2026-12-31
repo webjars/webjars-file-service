@@ -23,6 +23,8 @@ Resources:
   User:
     Type: AWS::IAM::User
     Properties:
+      PermissionsBoundary:
+        Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/webjars-file-service-boundary
       Policies:
       - PolicyDocument:
           Version: 2012-10-17

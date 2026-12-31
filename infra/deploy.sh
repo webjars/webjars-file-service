@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Create/update the S3 bucket + IAM user stack and hand its credentials to the
-# service.
+# Create/update the S3 bucket + IAM user stack (except prod's, which Git sync
+# deploys) and hand its credentials to the service.
 #
 #   infra/deploy.sh local            # writes .env.local (gitignored) for `./sbta Test/run`
 #   infra/deploy.sh prod             # sets config vars on the Heroku app (restarts it)
@@ -24,13 +24,15 @@ local_env_file="$root_dir/.env.local"
 read -r -a aws <<< "${AWS:-aws}"
 aws() { "${aws[@]}" --region "$region" "$@"; }
 
-(cd "$infra_dir" && pkl eval aws.pkl -f yaml -o aws.yaml)
-
-aws cloudformation deploy \
-  --stack-name "$stack" \
-  --template-file "$infra_dir/aws.yaml" \
-  --capabilities CAPABILITY_IAM \
-  --no-fail-on-empty-changeset
+# Git sync deploys prod from main (infra/deploy-prod.yaml); the other stacks are deployed here.
+if [[ "$env_name" != prod ]]; then
+  (cd "$infra_dir" && pkl eval aws.pkl -f yaml -o aws.yaml)
+  aws cloudformation deploy \
+    --stack-name "$stack" \
+    --template-file "$infra_dir/aws.yaml" \
+    --capabilities CAPABILITY_IAM \
+    --no-fail-on-empty-changeset
+fi
 
 output() {
   aws cloudformation describe-stacks --stack-name "$stack" \

@@ -6,6 +6,10 @@
 /// CloudFormation resource: its secret would be exposed in stack outputs.
 /// `deploy.sh` creates and rotates it out of band.
 ///
+/// `webjars-file-service-prod` is deployed by CloudFormation Git sync from `main` (`deploy-prod.yaml`), as a role in the `bootstrap`
+/// stack of jamesward/projects, which may make the user only with `webjars-file-service-boundary`. `deploy.sh` deploys the other
+/// stacks itself.
+///
 /// Regenerate after editing: `pkl eval aws.pkl -f yaml -o aws.yaml`
 amends "@cfn/template.pkl"
 
@@ -48,6 +52,8 @@ Resources {
   }
 
   ["User"] = new iamuser.User {
+    // The most its access key can do, whatever its policy says: the bootstrap stack's `webjars-file-service-boundary`.
+    PermissionsBoundary = cloudformation.Sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/webjars-file-service-boundary")
     Policies {
       new {
         PolicyName = "webjars-file-service-bucket"

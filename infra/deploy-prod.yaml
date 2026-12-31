@@ -1,0 +1,2 @@
+# CloudFormation Git sync deployment file for the webjars-file-service-prod stack. The path is from the repository's root.
+template-file-path: infra/aws.yaml
