@@ -48,4 +48,4 @@ Compile / packageDoc / publishArtifact := false
 // SkillsJars: extract agent Skills with `./sbta extractSkillsJars`
 skillsJarsOutputDir := Some(file(".kiro/skills"))
 
-libraryDependencies += "com.jamesward" % "skills" % "0.0.34" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.35" % Skills
