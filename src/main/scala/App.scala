@@ -122,7 +122,7 @@ object App extends ZIOAppDefault:
    */
   val snapshotLogger: ZIO[WebJarStore, Nothing, Long] =
     ZIO.serviceWithZIO[WebJarStore]: store =>
-      store.stagedCount.zip(store.stagedBytes).zip(store.storedCount).zip(store.uploadingCount).zip(store.busyCount).zip(store.absentCount).zip(store.uploadsLastHour).zip(store.rateLimitedCount).flatMap: (staged, stagedBytes, storedGavs, uploadingGavs, busy, absentGavs, uploadsLastHour, rateLimited) =>
+      store.stagedCount.zip(store.stagedBytes).zip(store.storedCount).zip(store.uploadingCount).zip(store.busyCount).zip(store.absentCount).zip(store.uploadsLastHour).zip(store.rateLimitedCount).zip(store.fileLists.loadedCount).zip(store.fileLists.loadedBytes).flatMap: (staged, stagedBytes, storedGavs, uploadingGavs, busy, absentGavs, uploadsLastHour, rateLimited, fileLists, fileListBytes) =>
         ZIO.succeed:
           val heap          = memoryBean.getHeapMemoryUsage.nn
           val (oldUsed, oldMax) = oldGenPool match
@@ -133,8 +133,8 @@ object App extends ZIOAppDefault:
           val directUsed = directBufferPool.fold(0L)(_.getMemoryUsed)
           val openFds    = unixOsBean.fold(-1L)(_.getOpenFileDescriptorCount)
           val inFlight   = inFlightStreams.get()
-          (heap.getUsed, heap.getMax, oldUsed, oldMax, directUsed, openFds, inFlight, threadBean.getThreadCount, threadBean.getPeakThreadCount)
-        .flatMap: (heapUsed, heapMax, oldUsed, oldMax, directUsed, openFds, inFlight, threads, peakThreads) =>
+          (heap.getUsed, heap.getMax, oldUsed, oldMax, directUsed, openFds, inFlight, threadBean.getThreadCount, threadBean.getPeakThreadCount, fileLists, fileListBytes)
+        .flatMap: (heapUsed, heapMax, oldUsed, oldMax, directUsed, openFds, inFlight, threads, peakThreads, fileLists, fileListBytes) =>
           ZIO.logInfo(
             s"memory_snapshot " +
               s"heap_used_mb=${heapUsed / 1024 / 1024} " +
@@ -153,6 +153,8 @@ object App extends ZIOAppDefault:
               s"uploads_busy_total=$busy " +
               s"uploads_last_hour=$uploadsLastHour " +
               s"uploads_rate_limited_total=$rateLimited " +
+              s"file_lists=$fileLists " +
+              s"file_lists_mb=${fileListBytes / 1024 / 1024} " +
               s"in_flight_streams=$inFlight"
           )
     .repeat(Schedule.fixed(30.seconds))
@@ -185,17 +187,26 @@ object App extends ZIOAppDefault:
     ZIO.serviceWithZIO[WebJarStore](_.known(gav)).someOrElseZIO(fetch(gav))
 
   final class WebJarCorruptException(message: String) extends java.io.IOException(message)
+  /** The webjar exists but has no such file; immutable, so the 404 is cacheable. */
+  final class FileNotInWebJarException(message: String) extends FileNotFoundException(message)
   final class TemporarilyUnavailableException(message: String) extends java.io.IOException(message)
 
   /** How long clients should wait before retrying a 503. */
   private val busyRetryAfter: Duration = 30.seconds
 
   /**
+   * CDN lifetime of a 404 for a file a webjar doesn't have. GAVs are
+   * immutable so it could be longer; a day bounds the damage of a wrong 404.
+   */
+  private val missingFileMaxAge: Duration = 1.day
+
+  /**
    * Map an error from a `/files`/`/listfiles`/`/numfiles` request flow
    * to an HTTP response. [[WebJarCorruptException]] becomes 422 (the
    * artifact exists but cannot be processed); [[TemporarilyUnavailableException]]
-   * becomes an uncacheable 503 with `Retry-After`; every other failure
-   * shape collapses to 404 (the artifact / file isn't here).
+   * becomes an uncacheable 503 with `Retry-After`; [[FileNotInWebJarException]]
+   * becomes a CDN-cacheable 404; every other failure shape collapses to an
+   * uncached 404 (the artifact isn't here, or may not be yet).
    */
   private def errorResponse(t: Throwable): Response =
     t match
@@ -203,6 +214,12 @@ object App extends ZIOAppDefault:
         Response(
           Status.UnprocessableEntity,
           body = Body.fromString(t.getMessage),
+        )
+      case _: FileNotInWebJarException =>
+        Response(
+          Status.NotFound,
+          Headers(Header.CacheControl.Multiple(NonEmptyChunk(Header.CacheControl.Public, Header.CacheControl.MaxAge(missingFileMaxAge.toSeconds.toInt)))),
+          Body.fromString(t.getMessage),
         )
       case _: TemporarilyUnavailableException =>
         Response(
@@ -267,7 +284,7 @@ object App extends ZIOAppDefault:
 
   private def firstExisting(source: WebJarSource, entries: List[String]): ZIO[Scope, Throwable, (String, ZStream[Any, Throwable, Byte])] =
     entries match
-      case Nil => ZIO.fail(FileNotFoundException("file not found in WebJar"))
+      case Nil => ZIO.fail(FileNotInWebJarException("file not found in WebJar"))
       case entry :: rest =>
         source.open(entry).flatMap:
           case Some(body) => ZIO.succeed(entry -> body)
@@ -383,18 +400,19 @@ object App extends ZIOAppDefault:
   val routes: Routes[FilesEnv, Response] =
     filesRoutes ++ otherRoutes
 
-  val serverConfig =
-    ZLayer.fromZIO:
-      for
-        system <- ZIO.system
-        maybePort <- system.env("PORT")
-      yield
-        maybePort.flatMap(_.toIntOption).fold(Server.Config.default)(Server.Config.default.port).copy(
-          responseCompression = Some(Server.Config.ResponseCompressionConfig.default)
-        )
+  def serverConfig(port: Int): Server.Config =
+    Server.Config.default.port(port).copy(
+      responseCompression = Some(Server.Config.ResponseCompressionConfig.default)
+    )
 
+  /** A server on `port`; 0 binds a free port (tests read it from `Server.install`). */
+  def serverOn(port: Int): ZLayer[Any, Throwable, Server] =
+    ZLayer.succeed(serverConfig(port)) >>> Server.live
+
+  /** The server on `PORT` (set by Heroku); locally, without it, zio-http's default port. */
   val serverLayer: ZLayer[Any, Throwable, Server] =
-    serverConfig >>> Server.live
+    ZLayer.fromZIO(System.env("PORT")).flatMap: env =>
+      serverOn(env.get.flatMap(_.toIntOption).fold(Server.Config.default.address.getPort)(identity))
 
   /**
    * `filesRoutes` wrapped in the strip → cache → restore bracket. Kept

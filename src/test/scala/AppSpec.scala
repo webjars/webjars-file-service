@@ -21,7 +21,9 @@ object AppSpec extends ZIOSpecDefault:
         val request = Request.get(URL.decode("/files/org.webjars/jquery/3.2.1/nonexistent.js").toOption.get)
         for
           response <- App.routes.runZIO(request)
-        yield assertTrue(response.status == Status.NotFound)
+        yield
+          // The webjar exists and is immutable, so CDNs may cache the 404.
+          assertTrue(response.status == Status.NotFound, response.headers.get("Cache-Control").exists(_.contains("max-age=86400")))
       },
 
       test("returns 404 for non-existent webjar version") {
@@ -441,7 +443,7 @@ object AppSpec extends ZIOSpecDefault:
         yield
           assertTrue(response.status == Status.Ok, body.startsWith("["))
       },
-    ).provide(Client.default, App.serverLayer, InMemoryObjectStore.layer, WebJarStore.layer, MavenCentral.MavenCentralRepo.live) @@ TestAspect.sequential, // todo: random server port and shared server (can't do that because Server.install duplicates routes)
+    ).provide(Client.default, App.serverOn(0), InMemoryObjectStore.layer, WebJarStore.layer, MavenCentral.MavenCentralRepo.live) @@ TestAspect.sequential, // todo: shared server (can't do that because Server.install duplicates routes)
 
   ).provide(Client.default, Scope.default, InMemoryObjectStore.layer, WebJarStore.layer, MavenCentral.MavenCentralRepo.live) @@ TestAspect.timeout(60.seconds)
   // Per-test wall-clock timeout. Every test here hits live Maven Central, so a

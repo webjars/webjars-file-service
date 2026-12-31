@@ -17,25 +17,25 @@ enum WebJarSource:
    * webjar's files live under `<artifactId>/<version>/` (most do), so the
    * common case costs one object-store request per file.
    */
-  case Stored(gav: GroupArtifactVersion, jarMeta: JarMeta, versionedLayout: Boolean, store: ObjectStore)
+  case Stored(gav: GroupArtifactVersion, jarMeta: JarMeta, versionedLayout: Boolean, store: ObjectStore, fileLists: FileLists)
   /** Staged on local disk while uploading; reads after it is retired go to the object store. */
-  case Local(jar: StagedJar, store: ObjectStore)
+  case Local(jar: StagedJar, store: ObjectStore, fileLists: FileLists)
 
   def webJar: GroupArtifactVersion =
     this match
-      case Stored(gav, _, _, _) => gav
-      case Local(jar, _)        => jar.gav
+      case Stored(gav, _, _, _, _) => gav
+      case Local(jar, _, _)        => jar.gav
 
   def meta: JarMeta =
     this match
-      case Stored(_, jarMeta, _, _) => jarMeta
-      case Local(jar, _)            => jar.meta
+      case Stored(_, jarMeta, _, _, _) => jarMeta
+      case Local(jar, _, _)            => jar.meta
 
   /** The same webjar read from the object store. */
   private def stored: WebJarSource =
     this match
-      case s: Stored         => s
-      case Local(jar, store) => Stored(jar.gav, jar.meta, versionedLayout = true, store)
+      case s: Stored                    => s
+      case Local(jar, store, fileLists) => Stored(jar.gav, jar.meta, versionedLayout = true, store, fileLists)
 
   /**
    * The jar entries a request path can map to, most likely first: webjars
@@ -46,15 +46,24 @@ enum WebJarSource:
     val withVersion    = s"${WebJarStore.webJarsPathPrefix}/${webJar.artifactId}/${webJar.version}/$file"
     val withoutVersion = s"${WebJarStore.webJarsPathPrefix}/${webJar.artifactId}/$file"
     this match
-      case Stored(_, _, false, _) => List(withoutVersion, withVersion)
+      case Stored(_, _, false, _, _) => List(withoutVersion, withVersion)
       case _                      => List(withVersion, withoutVersion)
 
-  /** A jar entry's bytes, or `None` if it doesn't exist. The stream is valid while the scope is open. */
+  /**
+   * A jar entry's bytes, or `None` if it doesn't exist. The stream is valid
+   * while the scope is open. A stored webjar's first missing entry loads its
+   * file list, which then answers later misses without object-store GETs.
+   */
   def open(entryName: String): ZIO[Scope, Throwable, Option[ZStream[Any, Throwable, Byte]]] =
     this match
-      case Stored(gav, _, _, store) =>
-        store.get(WebJarStore.fileKey(gav, entryName)).map(_.map(_.body))
-      case Local(jar, _) =>
+      case Stored(gav, _, _, store, fileLists) =>
+        fileLists.contains(gav, entryName).flatMap:
+          case Some(false) => ZIO.none
+          case _ =>
+            store.get(WebJarStore.fileKey(gav, entryName))
+              .tap(found => fileLists.learn(gav).when(found.isEmpty))
+              .map(_.map(_.body))
+      case Local(jar, _, _) =>
         jar.hasEntry(entryName)
           .map(Option.when(_)(jar.streamEntry(entryName).catchAll:
             case _: StagedJar.Retired => ZStream.unwrapScoped(stored.open(entryName).someOrFail(java.nio.file.NoSuchFileException(entryName)))
@@ -71,12 +80,12 @@ enum WebJarSource:
    */
   def fileNames: ZStream[Any, Throwable, String] =
     this match
-      case Stored(gav, _, _, store) =>
+      case Stored(gav, _, _, store, _) =>
         ZStream.unwrapScoped:
           store.get(WebJarStore.fileListKey(gav))
             .someOrFail(IllegalStateException(s"file list missing for stored $gav"))
             .map(_.body.via(ZPipeline.utf8Decode >>> ZPipeline.splitLines).filter(_.nonEmpty))
-      case Local(jar, _) =>
+      case Local(jar, _, _) =>
         ZStream.unwrap:
           jar.entryNames(WebJarStore.isWebJarFile).map(names => ZStream.fromIterable(names.sorted)).catchAll:
             case _: StagedJar.Retired => ZIO.succeed(stored.fileNames)
@@ -156,16 +165,17 @@ final case class WebJarStore(
   maxUploadsPerHour: Int,
   uploadStarts: Ref[Chunk[Instant]],
   rateLimitedRejections: Ref[Long],
+  fileLists: FileLists,
 ):
   import WebJarStore.*
 
   /** The source for a GAV if it's available without taking a new upload slot. */
   def known(gav: GroupArtifactVersion): ZIO[Any, Nothing, Option[WebJarSource]] =
     stored.get.map(_.get(gav)).flatMap:
-      case Some(s) => ZIO.some(s.source(gav, objects))
+      case Some(s) => ZIO.some(s.source(gav, objects, fileLists))
       case None =>
         slots.get.map(_.get(gav)).flatMap:
-          case Some(staging) => staging.await.fold(_ => None, jar => Some(WebJarSource.Local(jar, objects)))
+          case Some(staging) => staging.await.fold(_ => None, jar => Some(WebJarSource.Local(jar, objects, fileLists)))
           case None =>
             absent.get.map(_.contains(gav)).flatMap: knownAbsent =>
               if knownAbsent then ZIO.none else fromManifest(gav)
@@ -176,7 +186,7 @@ final case class WebJarStore(
    */
   def fetch(gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, FetchError | UploadsBusy | UploadsRateLimited, WebJarSource] =
     stored.get.map(_.get(gav)).flatMap:
-      case Some(s) => ZIO.succeed(s.source(gav, objects))
+      case Some(s) => ZIO.succeed(s.source(gav, objects, fileLists))
       case None =>
         Promise.make[FetchError, StagedJar].flatMap: mine =>
           slots.get.map(_.contains(gav)).flatMap: joining =>
@@ -200,7 +210,7 @@ final case class WebJarStore(
               // The slot owner runs as a daemon so a requester being interrupted
               // can't leave the promise incomplete or the slot held.
               (ZIO.logInfo(s"webjar_upload_started gav=$gav") *> populate(gav, mine).forkDaemon).when(staging eq mine) *>
-                staging.await.map(WebJarSource.Local(_, objects))
+                staging.await.map(WebJarSource.Local(_, objects, fileLists))
 
   /** Records an upload start if fewer than `maxUploadsPerHour` started in the last hour. */
   private val tryStartUpload: UIO[Boolean] =
@@ -271,7 +281,7 @@ final case class WebJarStore(
       .tap:
         case Some(s) => stored.update(_.updated(gav, s))
         case None    => absent.update(a => (if a.size >= maxAbsent then Set.empty else a) + gav)
-      .map(_.map(_.source(gav, objects)))
+      .map(_.map(_.source(gav, objects, fileLists)))
       // An object-store outage degrades to the download path rather than failing requests.
       .catchAllCause(c => ZIO.logWarningCause(s"manifest read failed gav=$gav", c).as(None))
 
@@ -367,8 +377,14 @@ object WebJarStore:
   /** Concurrent reads of original-format manifests, which can be megabytes. */
   private val maxConcurrentLegacyManifestReads = 2
 
+  /**
+   * Heap for cached file lists (see [[FileLists]]), separate from
+   * `memoryBudgetKb`, which only covers objects in transit.
+   */
+  private val fileListCacheBytes = 32L * 1024 * 1024
+
   /** Permits to reserve for an object of `bytes`; at least 1, at most the whole budget. */
-  private def budgetKb(bytes: Long): Int =
+  def budgetKb(bytes: Long): Int =
     math.min(memoryBudgetKb.toLong, math.max(1L, (bytes + 1023) / 1024)).toInt
 
   /** Bound for `absent`; real webjar versions number ~83k, junk paths are unbounded. */
@@ -394,8 +410,8 @@ object WebJarStore:
 
   /** What the in-memory index keeps per stored GAV. */
   final case class StoredGav(meta: JarMeta, versionedLayout: Boolean):
-    def source(gav: GroupArtifactVersion, objects: ObjectStore): WebJarSource =
-      WebJarSource.Stored(gav, meta, versionedLayout, objects)
+    def source(gav: GroupArtifactVersion, objects: ObjectStore, fileLists: FileLists): WebJarSource =
+      WebJarSource.Stored(gav, meta, versionedLayout, objects, fileLists)
 
   private def versionedLayout(gav: GroupArtifactVersion, files: Seq[String]): Boolean =
     val prefix = s"$webJarsPathPrefix/${gav.artifactId}/${gav.version}/"
@@ -436,7 +452,8 @@ object WebJarStore:
       busy    <- Ref.make(0L)
       starts  <- Ref.make(Chunk.empty[Instant])
       limited <- Ref.make(0L)
-    yield WebJarStore(objects, stagingDir, maxConcurrentUploads, permits, memory, legacy, stored, absent, slots, staged, busy, maxUploadsPerHour, starts, limited)
+      lists   <- FileLists.make(objects, fileListCacheBytes, memory)
+    yield WebJarStore(objects, stagingDir, maxConcurrentUploads, permits, memory, legacy, stored, absent, slots, staged, busy, maxUploadsPerHour, starts, limited, lists)
 
   /** Reads `MAX_UPLOADS_PER_HOUR` from the environment (Heroku config var). */
   val layer: ZLayer[ObjectStore, Config.Error, WebJarStore] =

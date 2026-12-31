@@ -63,6 +63,8 @@ object WebJarStoreSpec extends ZIOSpecDefault:
       .provide(Floci.objectStore, WebJarStore.layer, Client.default, MavenCentral.MavenCentralRepo.live, Scope.default),
     suite("upload slots")(busy, sharedFilePermits, absentCache, legacyManifest)
       .provide(Client.default, MavenCentral.MavenCentralRepo.live, Scope.default),
+    suite("file lists")(missingFilesSkipGets, fileListEviction)
+      .provide(Client.default, MavenCentral.MavenCentralRepo.live, Scope.default),
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(2.minutes)
 
   /** Counts reads per key and tracks how many writes are in flight at once. */
@@ -90,6 +92,53 @@ object WebJarStoreSpec extends ZIOSpecDefault:
         _       <- store.storedCount.repeat(Schedule.recurUntil[Int](_ == 2) && Schedule.spaced(50.millis))
         max     <- objects.maxInFlight.get
       yield assertTrue(max <= 3, max >= 2)
+
+  private def missingFilesSkipGets =
+    test("after a stored webjar's first missing file, misses cost no object-store GETs"):
+      def missing(n: Int) = s"${WebJarStore.webJarsPathPrefix}/jquery/3.2.1/spam-$n.php"
+      def readsOf(objects: InstrumentedObjectStore, entry: String) =
+        objects.reads.get.map(_.getOrElse(WebJarStore.fileKey(gav, entry), 0))
+      for
+        objects <- instrumented
+        dir     <- WebJarStore.stagingDir
+        store   <- WebJarStore.make(objects, dir, maxConcurrentUploads = 1)
+        _       <- store.fetch(gav)
+        _       <- awaitStored(store)
+        stored  <- store.known(gav).some
+        first   <- ZIO.scoped(stored.open(missing(0)))
+        _       <- store.fileLists.loadedCount.repeat(Schedule.recurUntil[Int](_ == 1) && Schedule.spaced(20.millis))
+        later   <- ZIO.foreach(1 to 5)(n => ZIO.scoped(stored.open(missing(n))))
+        hit     <- bytesOf(stored, jqueryJs)
+        reads0  <- readsOf(objects, missing(0))
+        readsN  <- ZIO.foreach(1 to 5)(n => readsOf(objects, missing(n)))
+        hitReads <- readsOf(objects, jqueryJs)
+      yield assertTrue(first.isEmpty, later.forall(_.isEmpty), hit.nonEmpty, reads0 == 1, readsN.forall(_ == 0), hitReads == 1)
+
+  private def fileListEviction =
+    test("cached file lists are evicted least recently used, and an oversized list isn't cached"):
+      val gavs = List("a", "b", "c", "d", "e").map(MavenCentral.gav("org.webjars", _, "1.0.0"))
+      val big  = MavenCentral.gav("org.webjars", "big", "1.0.0")
+      def names(g: MavenCentral.GroupArtifactVersion, n: Int) = (1 to n).map(i => s"${WebJarStore.webJarsPathPrefix}/${g.artifactId}/1.0.0/f$i.js")
+      def entry(g: MavenCentral.GroupArtifactVersion) = s"${WebJarStore.webJarsPathPrefix}/${g.artifactId}/1.0.0/f1.js"
+      def write(memory: ObjectStore, g: MavenCentral.GroupArtifactVersion, n: Int) =
+        memory.write(WebJarStore.fileListKey(g), names(g, n).mkString("", "\n", "\n").getBytes.nn, None)
+      def learned(lists: FileLists, g: MavenCentral.GroupArtifactVersion) =
+        lists.learn(g) *> lists.contains(g, entry(g)).repeat(Schedule.recurUntil[Option[Boolean]](_.isDefined) && Schedule.spaced(20.millis))
+      for
+        memory  <- InMemoryObjectStore.make
+        _       <- ZIO.foreachDiscard(gavs)(write(memory, _, 10))
+        _       <- write(memory, big, 200)
+        permits <- Semaphore.make(1024)
+        // A ten-file list weighs about 630 bytes: room for four, not five.
+        lists   <- FileLists.make(memory, 2600L, permits)
+        _       <- ZIO.foreachDiscard(gavs.take(4))(learned(lists, _))
+        _       <- lists.contains(gavs(0), entry(gavs(0)))
+        _       <- learned(lists, gavs(4))
+        cached  <- ZIO.foreach(gavs)(g => lists.contains(g, entry(g)))
+        _       <- lists.learn(big) *> lists.loadedCount.repeat(Schedule.recurUntil[Int](_ == 5) && Schedule.spaced(20.millis))
+        bigHas  <- lists.contains(big, entry(big))
+        bytes   <- lists.loadedBytes
+      yield assertTrue(cached == List(Some(true), None, Some(true), Some(true), Some(true)), bigHas.isEmpty, bytes <= 2600L)
 
   private def legacyManifest =
     test("an original-format manifest (embedded file list) is rewritten small, with a separate streamed file list"):
