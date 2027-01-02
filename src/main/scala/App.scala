@@ -12,6 +12,8 @@ import scala.jdk.CollectionConverters.*
 
 object App extends ZIOAppDefault:
 
+  override val bootstrap: ZLayer[ZIOAppArgs, Any, Any] = AppLogging.json
+
   given CanEqual[Path, Path] = CanEqual.derived
   given CanEqual[Method, Method] = CanEqual.derived
   given CanEqual[Status, Status] = CanEqual.derived
@@ -205,10 +207,23 @@ object App extends ZIOAppDefault:
    * to an HTTP response. [[WebJarCorruptException]] becomes 422 (the
    * artifact exists but cannot be processed); [[TemporarilyUnavailableException]]
    * becomes an uncacheable 503 with `Retry-After`; [[FileNotInWebJarException]]
-   * becomes a CDN-cacheable 404; every other failure shape collapses to an
-   * uncached 404 (the artifact isn't here, or may not be yet).
+   * becomes a CDN-cacheable 404; a webjar or file that isn't there is an
+   * uncached 404 (it may be published later). Anything else is our failure, so
+   * it is logged (see [[FailureLog]]) and is a 503 if it passes by itself, else
+   * an uncacheable 500: never a 404, which callers take as "doesn't exist".
    */
-  private def errorResponse(t: Throwable): Response =
+  private def errorResponse(gav: MavenCentral.GroupArtifactVersion)(t: Throwable): UIO[Response] =
+    t match
+      case _: WebJarCorruptException | _: FileNotInWebJarException | _: TemporarilyUnavailableException | _: FileNotFoundException | _: java.nio.file.NoSuchFileException =>
+        ZIO.succeed(expectedErrorResponse(t))
+      case _ =>
+        FailureLog.log(s"webjar request failed gav=$gav", Cause.fail(t)).as:
+          if FailureLog.isTransient(t) then
+            expectedErrorResponse(TemporarilyUnavailableException(s"WebJar $gav could not be read from storage"))
+          else
+            Response(Status.InternalServerError, Headers(Header.CacheControl.NoStore), Body.fromString(s"WebJar $gav could not be read"))
+
+  private def expectedErrorResponse(t: Throwable): Response =
     t match
       case _: WebJarCorruptException =>
         Response(
@@ -280,7 +295,11 @@ object App extends ZIOAppDefault:
           ZStream.unwrapScoped[Any]:
             ZIO.acquireRelease(ZIO.succeed(inFlightStreams.incrementAndGet()))(_ => ZIO.succeed(inFlightStreams.decrementAndGet()))
               .as(body)
-        Response(status = Status.Ok, headers = headers(entry), body = Body.fromStreamChunked(counted))
+        Response(status = Status.Ok, headers = headers(entry), body = Body.fromStreamChunked(logBodyFailure(source.webJar, counted)))
+
+  /** The status is already sent when a body fails, and zio-http closes the connection without logging why. */
+  private def logBodyFailure[A](gav: MavenCentral.GroupArtifactVersion, body: ZStream[Any, Throwable, A]): ZStream[Any, Throwable, A] =
+    body.tapErrorCause(FailureLog.log(s"webjar response body failed gav=$gav", _))
 
   private def firstExisting(source: WebJarSource, entries: List[String]): ZIO[Scope, Throwable, (String, ZStream[Any, Throwable, Byte])] =
     entries match
@@ -301,7 +320,7 @@ object App extends ZIOAppDefault:
             ZIO.logInfo(s"webjar_source=$sourceLabel gav=$gav") *>
               maybeSource.fold(fetch(gav))(ZIO.succeed(_))
                 .flatMap(serveFile(_, file, request))
-                .catchAll(e => ZIO.succeed(errorResponse(e)))
+                .catchAll(errorResponse(gav))
         else
           val path = Path.root / "files" / "org.webjars" ++ request.url.path.drop(2)
           ZIO.succeed(Response.redirect(request.url.path(path), true))
@@ -317,10 +336,10 @@ object App extends ZIOAppDefault:
             ZStream.succeed("]")
 
         // todo cache headers
-        Handler.fromStreamChunked(jsonStream)
+        Handler.fromStreamChunked(logBodyFailure(gav, jsonStream))
           .map(_.contentType(MediaType.application.json))
     .catchAll:
-      e => errorResponse(e).toHandler
+      e => Handler.fromZIO(errorResponse(gav)(e))
 
   def numFilesHandler(gav: MavenCentral.GroupArtifactVersion, req: Request): Handler[FilesEnv, Nothing, (MavenCentral.GroupArtifactVersion, Request), Response] =
     // todo cache headers
@@ -329,7 +348,7 @@ object App extends ZIOAppDefault:
         .flatMap(_.contents.runCount)
         .map(num => Response.text(num.toString))
     .catchAll:
-      e => errorResponse(e).toHandler
+      e => Handler.fromZIO(errorResponse(gav)(e))
 
   val fileOptionsHandler: Handler[Any, Nothing, Request, Response] =
     Handler.fromFunction[Request] { _ =>
@@ -475,7 +494,10 @@ object App extends ZIOAppDefault:
    * Annotates every log line of a request, including the forked upload's
    * `webjar_upload_started` / `webjar_downloaded` / `webjar_uploaded` lines,
    * with the client IP (the last `X-Forwarded-For` hop, which Heroku's router
-   * adds) and User-Agent, so the source of uploads can be traced.
+   * adds) and User-Agent, so the source of uploads can be traced, and with the
+   * router's `X-Request-ID`. A route's defect is logged here, by `sandbox`, so
+   * that its line has them too; the server then finds a plain 500 and doesn't
+   * log it again.
    */
   private def withClientAnnotations[Env](routes: Routes[Env, Response]): Routes[Env, Response] =
     routes.transform: handler =>
@@ -484,14 +506,15 @@ object App extends ZIOAppDefault:
           val ip = request.headers.get("X-Forwarded-For").flatMap(_.split(',').lastOption).map(_.trim).filter(_.nonEmpty)
             .orElse(request.remoteAddress.map(_.getHostAddress.nn))
           val ua = request.headers.get(Header.UserAgent.name)
-          val annotations = ip.map(LogAnnotation("client_ip", _)).toList ++ ua.map(LogAnnotation("client_user_agent", _)).toList
+          val requestId = request.headers.get("X-Request-ID")
+          val annotations = requestId.map(LogAnnotation("request_id", _)).toList ++ ip.map(LogAnnotation("client_ip", _)).toList ++ ua.map(LogAnnotation("client_user_agent", _)).toList
           annotations match
-            case head :: tail => ZIO.logAnnotate(head, tail*)(handler(request))
-            case Nil          => handler(request)
+            case head :: tail => ZIO.logAnnotate(head, tail*)(handler.sandbox.apply(request))
+            case Nil          => handler.sandbox.apply(request)
 
   /** The server, with the object store as the only swappable piece (see `AppTest`). */
   def serve(objectStore: ZLayer[Any, Throwable, ObjectStore]): ZIO[Any, Throwable, Nothing] =
-    (snapshotLogger.forkDaemon *> Server.serve(app)).provide(
+    (snapshotLogger.tapDefect(ZIO.logErrorCause("memory snapshots stopped", _)).forkDaemon *> Server.serve(app)).provide(
       serverLayer,
       Client.default.update(_ @@ ZClientAspect.requestLogging()),
       // repo1 is authoritative; Google's GCS copy serves immutable files (jars,

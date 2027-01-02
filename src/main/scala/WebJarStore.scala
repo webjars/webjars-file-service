@@ -115,7 +115,8 @@ final case class UploadsBusy(gav: GroupArtifactVersion)
 /** More than `maxUploadsPerHour` new GAVs were started in the last hour. */
 final case class UploadsRateLimited(gav: GroupArtifactVersion)
 final case class UpstreamCorrupt(gav: GroupArtifactVersion, sizeBytes: Long, reason: String)
-final case class UpstreamUnavailable(gav: GroupArtifactVersion, reason: String)
+final case class UpstreamUnavailable(gav: GroupArtifactVersion, cause: Throwable):
+  def reason: String = String.valueOf(cause.getMessage)
 
 type FetchError = NotFoundError | UpstreamCorrupt | UpstreamUnavailable
 
@@ -238,7 +239,7 @@ final case class WebJarStore(
       .flatMap:
         case Exit.Success(jar) =>
           upload(gav, jar)
-            .catchAllCause(c => ZIO.logErrorCause(s"webjar upload failed gav=$gav", c))
+            .catchAllCause(FailureLog.log(s"webjar upload failed gav=$gav", _))
             .ensuring(jar.retire)
         case Exit.Failure(cause) =>
           // Nonexistent GAVs (bad paths) can be requested without bound; don't remember them.
@@ -253,15 +254,15 @@ final case class WebJarStore(
       for
         url      <- MavenCentral.jarUri(gav.groupId, gav.artifactId, gav.version).mapError:
                       case nf: NotFoundError => nf
-                      case t: Throwable      => UpstreamUnavailable(gav, t.getMessage.nn)
-        timed    <- MavenCentral.downloadJar(url, file).mapError(t => UpstreamUnavailable(gav, String.valueOf(t.getMessage))).timed
+                      case t: Throwable      => UpstreamUnavailable(gav, t)
+        timed    <- MavenCentral.downloadJar(url, file).mapError(UpstreamUnavailable(gav, _)).timed
         size     <- ZIO.attemptBlockingIO(file.length()).orElseSucceed(0L)
         _        <- ZIO.logInfo(s"webjar_downloaded gav=$gav size_kb=${size / 1024} duration_ms=${timed._1.toMillis}")
         jar      <- StagedJar.open(gav, timed._2, file, staged.update(_ - file)).catchAll:
                       case e: ZipException =>
                         deleteFile(file) *> ZIO.fail(UpstreamCorrupt(gav, size, String.valueOf(e.getMessage)))
                       case e: IOException =>
-                        deleteFile(file) *> ZIO.fail(UpstreamUnavailable(gav, String.valueOf(e.getMessage)))
+                        deleteFile(file) *> ZIO.fail(UpstreamUnavailable(gav, e))
         _        <- staged.update(_.updated(file, size))
       yield jar
     // A corrupt download is usually a truncated transfer; retry a couple of times.
@@ -270,7 +271,13 @@ final case class WebJarStore(
         case _: UpstreamCorrupt => true
         case _                  => false
     )
-      .tapError(e => deleteFile(file) *> ZIO.logWarning(s"webjar download failed gav=$gav error=$e"))
+      .tapError(e => deleteFile(file) *> logDownloadFailure(gav, e))
+
+  private def logDownloadFailure(gav: GroupArtifactVersion, e: FetchError): UIO[Unit] =
+    e match
+      case _: NotFoundError       => ZIO.logInfo(s"webjar not found gav=$gav")
+      case e: UpstreamCorrupt     => ZIO.logWarning(s"webjar download corrupt gav=$gav size=${e.sizeBytes} reason=${e.reason}")
+      case e: UpstreamUnavailable => FailureLog.log(s"webjar download failed gav=$gav", Cause.fail(e.cause))
 
   private def deleteFile(file: File): UIO[Unit] =
     ZIO.attemptBlockingIO(file.delete()).ignoreLogged
@@ -283,7 +290,7 @@ final case class WebJarStore(
         case None    => absent.update(a => (if a.size >= maxAbsent then Set.empty else a) + gav)
       .map(_.map(_.source(gav, objects, fileLists)))
       // An object-store outage degrades to the download path rather than failing requests.
-      .catchAllCause(c => ZIO.logWarningCause(s"manifest read failed gav=$gav", c).as(None))
+      .catchAllCause(c => FailureLog.log(s"manifest read failed gav=$gav", c).as(None))
 
   /** Reads a manifest, reserving its size from the memory budget while it's held. */
   private def readManifest(gav: GroupArtifactVersion): Task[Option[Manifest]] =

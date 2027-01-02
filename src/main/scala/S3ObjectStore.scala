@@ -109,13 +109,15 @@ object S3ObjectStore:
           endpoint.path(Path.root / bucket.value)
 
   final case class S3Error(operation: String, bucket: BucketName, key: StoreKey, status: Int, code: Option[String])
-    extends IOException(s"S3 $operation s3://${bucket.value}/${key.value} failed: $status ${code.getOrElse("")}")
+    extends IOException(s"S3 $operation s3://${bucket.value}/${key.value} failed: $status ${code.getOrElse("")}"):
+    /** S3 failing or throttling (SlowDown), as opposed to refusing or not understanding the request. */
+    def isTransient: Boolean = status == 500 || status == 503
 
   private val errorCode = "<Code>([^<]+)</Code>".r
 
   private val transientRetry: Schedule[Any, Throwable, Any] =
     (Schedule.exponential(100.millis).jittered && Schedule.recurs(3)).whileInput[Throwable]:
-      case e: S3Error => e.status == 500 || e.status == 503
+      case e: S3Error => e.isTransient
       case _          => true // connection-level failures
 
   /**

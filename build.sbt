@@ -11,12 +11,12 @@ scalacOptions ++= Seq(
 libraryDependencies ++= Seq(
   "com.jamesward" %% "zio-mavencentral" % "0.22.1",
 
-  "org.slf4j" % "slf4j-simple" % "2.0.20",
+  "dev.zio" %% "zio-logging-slf4j2-bridge" % "2.5.5",
 
   "dev.zio" %% "zio-test"     % "2.1.28" % Test,
   "dev.zio" %% "zio-test-sbt" % "2.1.28" % Test,
   // Local S3 emulator for tests and `Test/run` without AWS credentials.
-  // Excludes its slf4j 1.x binding, which conflicts with slf4j-simple 2.x.
+  // Excludes its slf4j 1.x binding, which conflicts with the slf4j 2.x bridge.
   ("io.floci" % "testcontainers-floci" % "2.19.0" % Test).exclude("org.slf4j", "slf4j-simple"),
 )
 

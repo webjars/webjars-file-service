@@ -7,6 +7,8 @@ import zio.*
  */
 object AppTest extends ZIOAppDefault:
 
+  override val bootstrap: ZLayer[ZIOAppArgs, Any, Any] = AppLogging.json
+
   override val run =
     for
       bucket <- System.env("S3_BUCKET")

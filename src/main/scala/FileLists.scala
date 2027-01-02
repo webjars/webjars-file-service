@@ -54,7 +54,7 @@ final case class FileLists(objects: ObjectStore, maxBytes: Long, memoryKb: Semap
                 .map(_.stripPrefix(prefix))
                 .runCollect
                 .map(lines => Some(Listing.Names(ArraySeq.unsafeWrapArray(lines.toArray.sorted))))
-    .catchAllCause(c => ZIO.logWarningCause(s"file list read failed gav=$gav", c).as(None))
+    .catchAllCause(c => FailureLog.log(s"file list read failed gav=$gav", c).as(None))
 
   /** Records a load result (forgetting failures so they're retried) and evicts down to `maxBytes`. */
   private def settle(gav: GroupArtifactVersion, result: Option[Listing]): UIO[Unit] =
